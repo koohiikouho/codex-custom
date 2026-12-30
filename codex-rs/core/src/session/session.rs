@@ -1049,6 +1049,17 @@ impl Session {
                 ));
             }
         };
+        // Capture the resumed rollout file's mtime before persistence opens/appends to it,
+        // so cold-resume pre-compaction sees the real idle duration since last activity.
+        let resumed_rollout_mtime: Option<chrono::DateTime<chrono::Utc>> = match &initial_history {
+            InitialHistory::Resumed(resumed) => resumed
+                .rollout_path
+                .as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|meta| meta.modified().ok())
+                .map(chrono::DateTime::<chrono::Utc>::from),
+            _ => None,
+        };
         let required_cyber_access_programs =
             thread_extension_init.get::<crate::cyber_access_program::RequiredCyberAccessPrograms>();
         let inherited_session_id = thread_extension_init
@@ -1811,6 +1822,9 @@ impl Session {
             state
                 .history
                 .attach_guardian_evidence_changes(Arc::downgrade(&guardian_evidence));
+            if let Some(mtime) = resumed_rollout_mtime {
+                state.last_response_at = Some(mtime);
+            }
             if matches!(initial_history, InitialHistory::Resumed(_)) {
                 state.persisted_dynamic_tools = initial_history
                     .get_dynamic_tools()

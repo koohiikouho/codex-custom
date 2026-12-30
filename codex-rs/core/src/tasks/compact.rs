@@ -37,29 +37,34 @@ impl Session {
             return run_manual_compact_task(self, step_context, world_state).await;
         }
 
-        let result = match ctx.provider.capabilities().remote_compaction {
-            RemoteCompactionSupport::V2 => {
-                emit_compact_metric(
-                    &self.services.session_telemetry,
-                    "remote_v2",
-                    /*manual*/ true,
-                );
-                crate::compact_remote_v2::run_remote_compact_task(
-                    self.clone(),
-                    step_context,
-                    world_state,
-                )
-                .await
-            }
-            RemoteCompactionSupport::Unsupported => {
-                emit_compact_metric(
-                    &self.services.session_telemetry,
-                    "local",
-                    /*manual*/ true,
-                );
-                crate::compact::run_compact_task(self.clone(), step_context, world_state).await
-            }
+        let use_local_compaction = ctx.config.compaction.should_force_local()
+            || matches!(
+                ctx.provider.capabilities().remote_compaction,
+                RemoteCompactionSupport::Unsupported
+            );
+        let result = if use_local_compaction {
+            emit_compact_metric(
+                &self.services.session_telemetry,
+                "local",
+                /*manual*/ true,
+            );
+            crate::compact::run_compact_task(self.clone(), step_context, world_state).await
+        } else {
+            emit_compact_metric(
+                &self.services.session_telemetry,
+                "remote_v2",
+                /*manual*/ true,
+            );
+            crate::compact_remote_v2::run_remote_compact_task(
+                self.clone(),
+                step_context,
+                world_state,
+            )
+            .await
         };
+        if result.is_ok() {
+            self.reset_compaction_circuit_breaker().await;
+        }
         if let Err(err) = result {
             if super::ends_turn_as_interrupted(&err) {
                 return Err(err);

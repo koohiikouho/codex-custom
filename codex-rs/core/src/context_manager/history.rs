@@ -1062,6 +1062,20 @@ impl ContextManager {
         self.history_version
     }
 
+    pub(crate) fn microcompact_stale_tool_outputs(
+        &mut self,
+        keep_recent: usize,
+        min_chars: usize,
+    ) -> usize {
+        let items = Arc::make_mut(&mut self.items);
+        let cleared =
+            crate::compact_custom::microcompact_stale_tool_outputs(items, keep_recent, min_chars);
+        if cleared > 0 {
+            self.history_version = self.history_version.saturating_add(1);
+        }
+        cleared
+    }
+
     pub(crate) fn input_sequence(&self) -> u64 {
         self.sampling.last_sequence
     }

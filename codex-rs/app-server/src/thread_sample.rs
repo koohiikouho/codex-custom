@@ -216,10 +216,14 @@ impl SampleTask {
         })
         .await
         .map_err(|error| internal_error(error.to_string()))?;
+        let effective_sample_model = options
+            .config
+            .thread_sample_model
+            .clone()
+            .or(params.model);
         let model = parent
             .model_info(
-                params
-                    .model
+                effective_sample_model
                     .as_deref()
                     .or(options.config.model.as_deref())
                     .unwrap_or(&snapshot.model),
@@ -309,7 +313,7 @@ impl SampleTask {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                model: params.model,
+                model: effective_sample_model,
                 effort: effort.map(Some),
                 ..Default::default()
             })

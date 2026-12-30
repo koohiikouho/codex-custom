@@ -943,3 +943,372 @@ fn assemble_compaction_history_keeps_compaction_last() {
     ];
     assert_eq!(refreshed, expected);
 }
+
+#[test]
+fn custom_compaction_caps_carryover_and_strips_images() {
+    let mut history = ContextManager::default();
+    let old_text = "old ".repeat(200);
+    let recent_text = "recent prompt";
+    let image_msg = ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
+        id: None,
+        role: "user".to_string(),
+        content: vec![
+            ContentItem::InputText {
+                text: recent_text.to_string(),
+            },
+            ContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,AAAA"),
+                },
+                detail: None,
+            },
+        ],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    history.replace(vec![user_message(&old_text), image_msg]);
+
+    let compacted = build_compacted_history_with_options(
+        &history,
+        &format!("{SUMMARY_PREFIX}\ncompact summary"),
+        /*max_tokens*/ 20,
+        /*strip_images*/ true,
+    );
+
+    let items = raw(compacted);
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            ResponseItem::Message { content, .. }
+                if content.iter().any(|part| matches!(part, ContentItem::InputImage { .. }))
+        )),
+        "expected all InputImage parts to be stripped"
+    );
+    let retained_text: String = items
+        .iter()
+        .filter_map(|item| match item {
+            ResponseItem::Message { content, .. } => content_items_to_text(content),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(retained_text.contains(recent_text));
+    assert!(retained_text.contains("compact summary"));
+    assert!(
+        !retained_text.contains(&old_text),
+        "expected old user text to be truncated/dropped under tight carryover budget"
+    );
+}
+
+#[tokio::test]
+async fn local_compaction_routes_to_external_openai_compatible_endpoint() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::method;
+    use wiremock::matchers::path;
+
+    let external_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-external-1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "External summary preserving key facts."
+                },
+                "finish_reason": "stop"
+            }]
+        })))
+        .expect(1)
+        .mount(&external_server)
+        .await;
+
+    // OpenAI mock server should receive ZERO requests when external endpoint succeeds.
+    let openai_server = responses::start_mock_server().await;
+    let provider =
+        ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", openai_server.uri())));
+    let external_url = format!("{}/v1", external_server.uri());
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        move |config| {
+            config.model = Some("gpt-5.2".to_string());
+            config.model_provider = provider;
+            config.model_provider.supports_websockets = false;
+            config.compaction.force_local = true;
+            config.compaction.external_endpoint = Some(external_url);
+            config.compaction.external_model = Some("mistral-small-latest".to_string());
+            config.compaction.external_timeout_secs = 30;
+            config.compaction.external_max_input_chars = 50_000;
+            config.compaction.retained_message_token_budget = Some(6_000);
+            config.compaction.strip_images = true;
+        },
+    )
+    .await;
+
+    session
+        .record_conversation_items(
+            &turn,
+            turn.model_info(),
+            &[
+                user_message("Investigate compaction drain"),
+                ResponseItem::Message {
+                    status: None,
+                    encrypted_content: None,
+                    id: None,
+                    role: "assistant".to_string(),
+                    content: vec![ContentItem::OutputText {
+                        text: "Found 64K carryover budget.".to_string(),
+                        annotations: None,
+                        logprobs: None,
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            ],
+        )
+        .await;
+
+    let step = session
+        .capture_step_context(turn, &tokio_util::sync::CancellationToken::new())
+        .await?;
+    let world_state = Arc::new(
+        session
+            .build_world_state_for_step(&step, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(Arc::clone(&session), step, world_state).await?;
+
+    let history = session.clone_history().await;
+    let joined: String = history
+        .raw_items()
+        .filter_map(|item| match item {
+            ResponseItem::Message { content, .. } => content_items_to_text(content),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("External summary preserving key facts."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_compaction_uses_compaction_model_override_and_sanitizes_encrypted_items()
+-> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let provider = ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        move |config| {
+            config.model = Some("gpt-5.2".to_string());
+            config.model_provider = provider;
+            config.model_provider.supports_websockets = false;
+            config.compaction.force_local = true;
+            config.compaction.model = Some("gpt-5.1-codex-mini".to_string());
+            config.compaction.retained_message_token_budget = Some(6_000);
+            config.compaction.strip_images = true;
+        },
+    )
+    .await;
+
+    session
+        .record_conversation_items(
+            &turn,
+            turn.model_info(),
+            &[
+                user_message("Refactor auth module"),
+                ResponseItem::Reasoning {
+                    id: None,
+                    summary: Vec::new(),
+                    content: None,
+                    encrypted_content: Some("model-specific-encrypted-reasoning".to_string()),
+                    internal_chat_message_metadata_passthrough: None,
+                },
+                ResponseItem::Compaction {
+                    id: None,
+                    encrypted_content: "model-specific-encrypted-compaction".to_string(),
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            ],
+        )
+        .await;
+
+    let mock = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_assistant_message("summary", "Cheap model summary."),
+            responses::ev_completed("compact-override-resp"),
+        ]),
+    )
+    .await;
+
+    let step = session
+        .capture_step_context(turn, &tokio_util::sync::CancellationToken::new())
+        .await?;
+    let world_state = Arc::new(
+        session
+            .build_world_state_for_step(&step, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(Arc::clone(&session), step, world_state).await?;
+
+    let req = mock.single_request();
+    assert_eq!(req.body_json()["model"], json!("gpt-5.1-codex-mini"));
+    let body_str = req.body_json().to_string();
+    assert!(!body_str.contains("model-specific-encrypted-reasoning"));
+    assert!(!body_str.contains("model-specific-encrypted-compaction"));
+
+    let history = session.clone_history().await;
+    let joined: String = history
+        .raw_items()
+        .filter_map(|item| match item {
+            ResponseItem::Message { content, .. } => content_items_to_text(content),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Cheap model summary."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_compaction_triggers_only_when_idle_and_above_min_tokens() {
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        |config| {
+            config.compaction.cold_resume_idle_minutes = Some(15);
+            config.compaction.cold_resume_min_tokens = 60_000;
+        },
+    )
+    .await;
+
+    // No prior response recorded -> must not trigger.
+    assert!(
+        !crate::session::turn::should_run_cold_resume_compaction(&session, &turn, 100_000).await
+    );
+
+    // Recent response (5 min ago) -> must not trigger.
+    session
+        .set_last_response_at(Some(chrono::Utc::now() - chrono::Duration::minutes(5)))
+        .await;
+    assert!(
+        !crate::session::turn::should_run_cold_resume_compaction(&session, &turn, 100_000).await
+    );
+
+    // Idle 20 min, below token threshold (30k < 60k) -> must not trigger.
+    session
+        .set_last_response_at(Some(chrono::Utc::now() - chrono::Duration::minutes(20)))
+        .await;
+    assert!(
+        !crate::session::turn::should_run_cold_resume_compaction(&session, &turn, 30_000).await
+    );
+
+    // Idle 20 min, above token threshold (80k >= 60k) -> MUST trigger.
+    assert!(
+        crate::session::turn::should_run_cold_resume_compaction(&session, &turn, 80_000).await
+    );
+}
+
+#[tokio::test]
+async fn cold_resume_model_override_applies_only_during_cold_resume() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let provider = ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        move |config| {
+            config.model = Some("gpt-5.2".to_string());
+            config.model_provider = provider;
+            config.model_provider.supports_websockets = false;
+            config.compaction.force_local = true;
+            // Warm compaction stays on active model; cold resume offloads to mini.
+            config.compaction.model = None;
+            config.compaction.cold_resume_model = Some("gpt-5.1-codex-mini".to_string());
+        },
+    )
+    .await;
+
+    session
+        .record_conversation_items(&turn, turn.model_info(), &[user_message("Hello")])
+        .await;
+
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_assistant_message("s1", "Warm summary"),
+                responses::ev_completed("resp-warm"),
+            ]),
+            responses::sse(vec![
+                responses::ev_assistant_message("s2", "Cold summary"),
+                responses::ev_completed("resp-cold"),
+            ]),
+        ],
+    )
+    .await;
+
+    // 1. Warm compaction -> active model (gpt-5.2)
+    let step_warm = session
+        .capture_step_context(Arc::clone(&turn), &tokio_util::sync::CancellationToken::new())
+        .await?;
+    let ws1 = Arc::new(
+        session
+            .build_world_state_for_step(&step_warm, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(Arc::clone(&session), step_warm, ws1).await?;
+
+    // 2. Cold-resume compaction -> cold_resume_model (gpt-5.1-codex-mini)
+    let step_cold = session
+        .capture_step_context(turn, &tokio_util::sync::CancellationToken::new())
+        .await?;
+    step_cold
+        .turn
+        .extension_data
+        .insert(crate::compact_custom::ColdResumeCompaction);
+    let ws2 = Arc::new(
+        session
+            .build_world_state_for_step(&step_cold, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(Arc::clone(&session), step_cold, ws2).await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body_json()["model"], json!("gpt-5.2"));
+    assert_eq!(requests[1].body_json()["model"], json!("gpt-5.1-codex-mini"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_circuit_breaker_trips_and_resets() {
+    let (session, _turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(session.compaction_circuit_breaker_tripped(Some(3)).await, None);
+    assert_eq!(session.record_compaction_outcome(false).await, 1);
+    assert_eq!(session.record_compaction_outcome(false).await, 2);
+    assert_eq!(session.compaction_circuit_breaker_tripped(Some(3)).await, None);
+    assert_eq!(session.record_compaction_outcome(false).await, 3);
+    assert_eq!(
+        session.compaction_circuit_breaker_tripped(Some(3)).await,
+        Some(3)
+    );
+    // Effective compaction or manual reset clears the counter.
+    assert_eq!(session.record_compaction_outcome(true).await, 0);
+    assert_eq!(session.compaction_circuit_breaker_tripped(Some(3)).await, None);
+}

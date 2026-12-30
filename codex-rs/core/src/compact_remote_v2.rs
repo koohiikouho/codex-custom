@@ -580,6 +580,7 @@ async fn collect_compaction_output(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_v2_compacted_history(
     active: &ActiveInputContext<'_>,
     (prompt_input, prompt_input_metadata): (Vec<ResponseItem>, Vec<Option<CodexHarnessMetadata>>),
@@ -588,6 +589,8 @@ fn build_v2_compacted_history(
     features: &Features,
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
+    retained_message_token_budget: usize,
+    strip_images: bool,
 ) -> (Vec<ResponseItemEnvelope>, usize) {
     debug_assert_eq!(prompt_input.len(), prompt_input_metadata.len());
     let prompt_input = prompt_input
@@ -607,12 +610,15 @@ fn build_v2_compacted_history(
                 || pending_sequence.is_some_and(|first| is_retained_pending_mail(item, first))
         },
         ResponseItemEnvelope::is_always_retained,
-        RETAINED_MESSAGE_TOKEN_BUDGET,
+        retained_message_token_budget,
         image_budget,
         audio_durations,
     );
     active.retain(&prompt_input, &mut selected);
-    let retained = selected.into_values().collect::<Vec<_>>();
+    let mut retained = selected.into_values().collect::<Vec<_>>();
+    if strip_images {
+        crate::compact_custom::strip_images_from_compacted_history(&mut retained);
+    }
     let retained_image_count = retained
         .iter()
         .map(|envelope| retained_input_image_count(&envelope.item))
@@ -636,6 +642,22 @@ pub(crate) fn retained_client_items(
     is_pinned: fn(&ResponseItemEnvelope) -> bool,
     window_features: Option<&Features>,
 ) -> BTreeMap<usize, ResponseItemEnvelope> {
+    retained_client_items_with_budget(
+        items,
+        audio_durations,
+        is_pinned,
+        window_features,
+        RETAINED_MESSAGE_TOKEN_BUDGET,
+    )
+}
+
+pub(crate) fn retained_client_items_with_budget(
+    items: &[ResponseItemEnvelope],
+    audio_durations: &FileAudioDurations,
+    is_pinned: fn(&ResponseItemEnvelope) -> bool,
+    window_features: Option<&Features>,
+    max_tokens: usize,
+) -> BTreeMap<usize, ResponseItemEnvelope> {
     select_retained_items(
         items,
         |item| {
@@ -643,7 +665,7 @@ pub(crate) fn retained_client_items(
                 || window_features.is_some_and(|features| should_retain_client_item(item, features))
         },
         is_pinned,
-        RETAINED_MESSAGE_TOKEN_BUDGET,
+        max_tokens,
         RetainedImageBudget::Disabled,
         audio_durations,
     )
@@ -1055,6 +1077,8 @@ mod tests {
             &Features::with_defaults(),
             RetainedImageBudget::Disabled,
             &FileAudioDurations::default(),
+            RETAINED_MESSAGE_TOKEN_BUDGET,
+            /*strip_images*/ false,
         )
     }
 
@@ -1154,6 +1178,8 @@ mod tests {
             &Features::with_defaults(),
             RetainedImageBudget::Disabled,
             &FileAudioDurations::default(),
+            RETAINED_MESSAGE_TOKEN_BUDGET,
+            /*strip_images*/ false,
         );
         assert_eq!(
             raw(retained),
@@ -1254,6 +1280,8 @@ mod tests {
                 &features,
                 RetainedImageBudget::Disabled,
                 &FileAudioDurations::default(),
+                RETAINED_MESSAGE_TOKEN_BUDGET,
+                /*strip_images*/ false,
             );
             let mut expected = vec![
                 ResponseItemEnvelope {

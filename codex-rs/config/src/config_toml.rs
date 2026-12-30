@@ -288,6 +288,15 @@ pub struct ConfigToml {
     /// Compact prompt used for history compaction.
     pub compact_prompt: Option<String>,
 
+    /// Custom long-horizon compaction settings (carryover cap, image stripping,
+    /// forced local compaction, model/external summarizer routing, cold-resume).
+    #[serde(default)]
+    pub compaction: Option<crate::types::CompactionConfigToml>,
+
+    /// Optional model slug override for app-server `thread/sample` requests
+    /// (for example routing prompt suggestions to `"gpt-6-luna"`).
+    pub thread_sample_model: Option<String>,
+
     /// When set, restricts ChatGPT login to one or more workspace identifiers.
     #[serde(default)]
     pub forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds>,

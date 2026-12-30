@@ -226,6 +226,11 @@ async fn build_and_install_compaction(
     {
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
+    let retained_message_token_budget = turn_context
+        .config
+        .compaction
+        .effective_retained_message_token_budget(RETAINED_MESSAGE_TOKEN_BUDGET);
+    let strip_images = turn_context.config.compaction.strip_images;
     let (compacted_history, retained_images) = build_v2_compacted_history(
         &ActiveInputContext::from_history(&sess.clone_history().await),
         (prompt_input, prompt_input_metadata),
@@ -238,6 +243,8 @@ async fn build_and_install_compaction(
             RetainedImageBudget::Disabled
         },
         crate::session::file_audio::snapshot(sess).await.as_ref(),
+        retained_message_token_budget,
+        strip_images,
     );
     let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {

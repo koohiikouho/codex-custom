@@ -2373,6 +2373,9 @@ impl Session {
             state.last_started_turn_id = last_started_turn_id;
             state.turn_attribution = turn_attribution;
             state.restored_turn_routing = restored_turn_routing;
+            if state.last_response_at.is_none() {
+                state.last_response_at = Self::last_activity_timestamp_from_rollout(rollout_items);
+            }
             if let Some(mut world_state) = world_state_baseline {
                 // Handles belong to this runtime; a saved checkpoint can also lag its fragment.
                 world_state.invalidate_section("command_sessions");
@@ -5728,6 +5731,7 @@ impl Session {
         };
         let (compacted_item, world_state_baseline, started_item) = {
             let mut state = self.state.lock().await;
+            state.last_response_at = Some(chrono::Utc::now());
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
@@ -6657,6 +6661,102 @@ impl Session {
         result
     }
 
+    pub(crate) async fn last_response_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.state.lock().await.last_response_at
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_last_response_at(
+        &self,
+        timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        self.state.lock().await.last_response_at = timestamp;
+    }
+
+    pub(crate) async fn compaction_circuit_breaker_tripped(
+        &self,
+        max_consecutive: Option<u32>,
+    ) -> Option<u32> {
+        let limit = max_consecutive?;
+        let count = self.state.lock().await.compaction_consecutive_failures;
+        (count >= limit).then_some(count)
+    }
+
+    pub(crate) async fn record_compaction_outcome(&self, effective: bool) -> u32 {
+        let mut state = self.state.lock().await;
+        if effective {
+            state.compaction_consecutive_failures = 0;
+        } else {
+            state.compaction_consecutive_failures =
+                state.compaction_consecutive_failures.saturating_add(1);
+        }
+        state.compaction_consecutive_failures
+    }
+
+    pub(crate) async fn reset_compaction_circuit_breaker(&self) {
+        self.state.lock().await.compaction_consecutive_failures = 0;
+    }
+
+    pub(crate) async fn microcompact_stale_tool_outputs_in_history(
+        &self,
+        turn_context: &TurnContext,
+        keep_recent: usize,
+        min_chars: usize,
+    ) -> usize {
+        let cleared = {
+            let mut state = self.state.lock().await;
+            state
+                .history
+                .microcompact_stale_tool_outputs(keep_recent, min_chars)
+        };
+        if cleared > 0 {
+            self.recompute_token_usage(turn_context).await;
+        }
+        cleared
+    }
+
+    fn last_activity_timestamp_from_rollout(
+        rollout_items: &[RolloutItem],
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        rollout_items.iter().rev().find_map(|item| match item {
+            RolloutItem::ResponseItem(envelope) => {
+                let create_time = match &envelope.item {
+                    ResponseItem::Message {
+                        internal_chat_message_metadata_passthrough: Some(meta),
+                        ..
+                    }
+                    | ResponseItem::FunctionCall {
+                        internal_chat_message_metadata_passthrough: Some(meta),
+                        ..
+                    }
+                    | ResponseItem::FunctionCallOutput {
+                        internal_chat_message_metadata_passthrough: Some(meta),
+                        ..
+                    }
+                    | ResponseItem::CustomToolCall {
+                        internal_chat_message_metadata_passthrough: Some(meta),
+                        ..
+                    }
+                    | ResponseItem::CustomToolCallOutput {
+                        internal_chat_message_metadata_passthrough: Some(meta),
+                        ..
+                    } => meta.create_time.as_ref(),
+                    _ => None,
+                }?;
+                let secs = create_time
+                    .as_i64()
+                    .or_else(|| create_time.as_f64().map(|v| v as i64))?;
+                chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+            }
+            RolloutItem::SessionMeta(meta) => {
+                chrono::DateTime::parse_from_rfc3339(&meta.meta.timestamp)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) async fn record_observed_response_completed(
         &self,
         turn_context: &TurnContext,
@@ -6665,6 +6765,7 @@ impl Session {
         usage: Option<&TokenUsage>,
         usage_metadata: Option<&ResponseUsageMetadata>,
     ) {
+        self.state.lock().await.last_response_at = Some(chrono::Utc::now());
         self.send_event(
             turn_context,
             EventMsg::RawResponseCompleted(RawResponseCompletedEvent {

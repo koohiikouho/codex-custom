@@ -730,6 +730,130 @@
       },
       "type": "object"
     },
+    "CompactionConfigToml": {
+      "additionalProperties": false,
+      "description": "Configuration for custom long-horizon compaction behavior in `config.toml` under `[compaction]`.",
+      "properties": {
+        "circuit_breaker_max_consecutive": {
+          "default": null,
+          "description": "Pause auto-compaction after this many consecutive failed or ineffective compactions (0 or unset disables the circuit breaker; recommended: 3).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "circuit_breaker_min_reduction_percent": {
+          "default": null,
+          "description": "Minimum percentage of active context tokens an auto-compaction must reclaim to count as effective (0–99, default: 15 when circuit breaker is enabled).",
+          "format": "uint8",
+          "maximum": 99.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cold_resume_idle_minutes": {
+          "default": null,
+          "description": "Automatically run pre-turn compaction when a new user turn arrives after at least this many idle minutes since the last completed model response (0 or unset disables).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cold_resume_min_tokens": {
+          "default": null,
+          "description": "Minimum active context tokens required for cold-resume pre-compaction (default: 60_000 when `cold_resume_idle_minutes` is enabled).",
+          "format": "int64",
+          "type": "integer"
+        },
+        "cold_resume_model": {
+          "default": null,
+          "description": "Optional Codex model slug override used ONLY for cold-resume pre-compaction (when prompt cache is already expired after idle time), e.g. `\"gpt-6-luna\"`.",
+          "type": "string"
+        },
+        "external_api_key_env": {
+          "default": null,
+          "description": "Optional environment variable name containing a Bearer token for `external_endpoint`.",
+          "type": "string"
+        },
+        "external_endpoint": {
+          "default": null,
+          "description": "Optional external OpenAI-compatible chat completions endpoint used for local compaction summarization (0% ChatGPT quota). Setting this implicitly selects local compaction.",
+          "type": "string"
+        },
+        "external_fallback_to_local": {
+          "default": null,
+          "description": "Whether to fall back to Codex local compaction if `external_endpoint` fails (default: true).",
+          "type": "boolean"
+        },
+        "external_max_input_chars": {
+          "default": null,
+          "description": "Maximum transcript character budget sent to `external_endpoint` (default: 400_000).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "external_model": {
+          "default": null,
+          "description": "Model identifier sent to `external_endpoint`.",
+          "type": "string"
+        },
+        "external_timeout_secs": {
+          "default": null,
+          "description": "Timeout in seconds for `external_endpoint` requests (default: 120).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "force_local": {
+          "default": null,
+          "description": "Force local compaction (`compact.rs`) instead of remote V2 compaction.",
+          "type": "boolean"
+        },
+        "microcompact_keep_recent_tool_outputs": {
+          "default": null,
+          "description": "On cold resume (after `cold_resume_idle_minutes`), clear stale tool outputs older than the newest N tool outputs before deciding whether LLM compaction is needed (unset disables).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "microcompact_min_output_chars": {
+          "default": null,
+          "description": "Minimum character length for a stale tool output to be cleared by cold-resume microcompact (default: 1_000).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "default": null,
+          "description": "Optional Codex model slug override used for all local compaction summarizations (for example `\"gpt-6.2-sol\"`, `\"gpt-6.1-terra\"`, or `\"gpt-6-luna\"`). Setting this implicitly selects local compaction. Leave unset with `force_local = true` to keep warm auto-compaction on the active model (preserving OpenAI's hot prompt cache) while optionally setting `cold_resume_model`.",
+          "type": "string"
+        },
+        "reactive_overflow_compaction": {
+          "default": null,
+          "description": "Recover from unexpected mid-turn `ContextWindowExceeded` errors on regular turns by running one reactive compaction and retrying the step (default: false).",
+          "type": "boolean"
+        },
+        "reasoning_effort": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ReasoningEffort"
+            }
+          ],
+          "default": null,
+          "description": "Optional reasoning effort override for local compaction when `model` or `cold_resume_model` is set."
+        },
+        "retained_message_token_budget": {
+          "default": null,
+          "description": "Maximum token budget for retained carryover messages after compaction. Overrides both remote V2 (64_000) and local (20_000) defaults when set.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "strip_images": {
+          "default": null,
+          "description": "Strip `InputImage` items from retained history on compaction (and from local compaction summarizer input) so the post-compaction floor stays flat.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "ComputerUseConfigToml": {
       "additionalProperties": false,
       "properties": {
@@ -8702,6 +8826,15 @@
       "description": "Compact prompt used for history compaction.",
       "type": "string"
     },
+    "compaction": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/CompactionConfigToml"
+        }
+      ],
+      "default": null,
+      "description": "Custom long-horizon compaction settings (carryover cap, image stripping, forced local compaction, model/external summarizer routing, cold-resume)."
+    },
     "computer_use": {
       "$ref": "#/definitions/ComputerUseConfigToml"
     },
@@ -10054,6 +10187,10 @@
     "suppress_unstable_features_warning": {
       "description": "Suppress warnings about unstable (under development) features.",
       "type": "boolean"
+    },
+    "thread_sample_model": {
+      "description": "Optional model slug override for app-server `thread/sample` requests (for example routing prompt suggestions to `\"gpt-6-luna\"`).",
+      "type": "string"
     },
     "thread_unload_delay_secs": {
       "description": "Seconds app-server waits to unload an idle thread after its last subscriber leaves. Automatic progress subscriptions alone do not keep a reloadable child loaded once its owner leaves. The delay restarts when the last observer leaves. Unloading releases the thread's MCP connections. State held only by an MCP server can be lost when its last connection closes. Defaults to 60 seconds. Zero unloads immediately. Resolved per thread at load time.",

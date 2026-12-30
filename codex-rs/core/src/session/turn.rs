@@ -390,9 +390,13 @@ pub(crate) async fn run_turn(
             .await;
         // Publish the failure only after prompt hooks finish, so clients cannot react to
         // an error by steering follow-up input into a turn still preserving its prompt.
-        let message_prefix = match turn_context.provider.capabilities().remote_compaction {
-            RemoteCompactionSupport::V2 => Some("Error running remote compact task".to_string()),
-            RemoteCompactionSupport::Unsupported => None,
+        let message_prefix = if turn_context.config.compaction.should_force_local() {
+            None
+        } else {
+            match turn_context.provider.capabilities().remote_compaction {
+                RemoteCompactionSupport::V2 => Some("Error running remote compact task".to_string()),
+                RemoteCompactionSupport::Unsupported => None,
+            }
         };
         sess.send_event(
             turn_context.as_ref(),
@@ -622,6 +626,7 @@ pub(crate) async fn run_turn(
 
     let mut next_step_context = Some(first_step_context);
     let mut guardian_budget_compacted = false;
+    let mut reactive_overflow_compacted = false;
     let mut unfinished_plan_id = None;
     loop {
         // Note that pending_input would be something like a message the user
@@ -863,6 +868,7 @@ pub(crate) async fn run_turn(
             Ok(None) => return Ok(None),
             Ok(Some((sampling_request_output, notify_messages, next))) => {
                 guardian_budget_compacted = false;
+                reactive_overflow_compacted = false;
 
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
@@ -1205,6 +1211,33 @@ pub(crate) async fn run_turn(
                 .await?;
                 can_drain_pending_input = false;
                 continue;
+            }
+            Err(err)
+                if auto_summarization_enabled
+                    && turn_context.config.compaction.reactive_overflow_compaction
+                    && matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
+                    && !reactive_overflow_compacted =>
+            {
+                reactive_overflow_compacted = true;
+                warn!(
+                    "Context window exceeded mid-turn; running reactive compaction and retrying step"
+                );
+                let compacted = run_auto_compact(
+                    &sess,
+                    Arc::clone(&step_context),
+                    Arc::clone(&step_context),
+                    &mut client_session,
+                    CompactionReason::ContextLimit,
+                    CompactionPhase::MidTurn,
+                    /*candidate*/ None,
+                    CompactionFallback::Foreground,
+                )
+                .await?;
+                if compacted {
+                    can_drain_pending_input = false;
+                    continue;
+                }
+                return Err(err);
             }
             Err(err) if crate::tasks::ends_turn_as_interrupted(&err) => {
                 return Err(err);
@@ -1828,9 +1861,46 @@ async fn run_pre_sampling_compact(
         cancellation_token,
     )
     .await?;
-    let token_status =
+    let mut token_status =
         super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
             .await;
+    let idle_past_threshold = !compacted
+        && is_cold_resume_idle(sess.as_ref(), turn_context.as_ref()).await;
+    if idle_past_threshold
+        && let Some(keep_recent) = turn_context
+            .config
+            .compaction
+            .microcompact_keep_recent_tool_outputs
+    {
+        let cleared = sess
+            .microcompact_stale_tool_outputs_in_history(
+                turn_context.as_ref(),
+                keep_recent,
+                turn_context.config.compaction.microcompact_min_output_chars,
+            )
+            .await;
+        if cleared > 0 {
+            let prev_tokens = token_status.active_context_tokens;
+            token_status = super::context_window::context_window_token_status(
+                sess.as_ref(),
+                turn_context.as_ref(),
+            )
+            .await;
+            info!(
+                cleared_tool_outputs = cleared,
+                tokens_before = prev_tokens,
+                tokens_after = token_status.active_context_tokens,
+                "Cold-resume microcompact cleared stale tool outputs"
+            );
+        }
+    }
+    let cold_resume_due = !compacted
+        && should_run_cold_resume_compaction(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            token_status.active_context_tokens,
+        )
+        .await;
     let candidate = super::async_compaction::take_ready(sess, turn_context).await;
     // A synchronous submit hook can still reject the input. Keep the recorded
     // usage decision in that case, including after a background summary.
@@ -1845,7 +1915,7 @@ async fn run_pre_sampling_compact(
             != Some(HookExecutionMode::Sync)
     {
         CompactionFallback::BeforeInput(pending_tokens)
-    } else if token_status.token_limit_reached {
+    } else if token_status.token_limit_reached || cold_resume_due {
         CompactionFallback::Foreground
     } else {
         CompactionFallback::Skip
@@ -1855,17 +1925,30 @@ async fn run_pre_sampling_compact(
         let step_context = sess
             .capture_step_context(Arc::clone(turn_context), cancellation_token)
             .await?;
-        run_auto_compact(
+        if cold_resume_due {
+            step_context
+                .turn
+                .extension_data
+                .insert(crate::compact_custom::ColdResumeCompaction);
+        }
+        let compact_result = run_auto_compact(
             sess,
             Arc::clone(&step_context),
-            step_context,
+            Arc::clone(&step_context),
             client_session,
             CompactionReason::ContextLimit,
             CompactionPhase::PreTurn,
             candidate,
             fallback,
         )
-        .await?;
+        .await;
+        if cold_resume_due {
+            step_context
+                .turn
+                .extension_data
+                .remove::<crate::compact_custom::ColdResumeCompaction>();
+        }
+        compact_result?;
     }
     Ok(())
 }
@@ -1990,6 +2073,34 @@ async fn run_auto_compact(
     if !sess.inline_compaction_allowed(turn_context)? {
         return Ok(false);
     }
+    let circuit_breaker_max = turn_context
+        .config
+        .compaction
+        .circuit_breaker_max_consecutive;
+    let circuit_breaker_min_reduction = turn_context
+        .config
+        .compaction
+        .circuit_breaker_min_reduction_percent;
+    if let Some(consecutive) = sess
+        .compaction_circuit_breaker_tripped(circuit_breaker_max)
+        .await
+    {
+        warn!(
+            consecutive_failures = consecutive,
+            "Skipping auto-compaction: circuit breaker tripped"
+        );
+        sess.send_event(
+            turn_context,
+            EventMsg::Warning(WarningEvent {
+                message: format!(
+                    "Auto-compaction paused after {consecutive} consecutive failed or ineffective compactions; run /compact manually or start a fresh thread."
+                ),
+            }),
+        )
+        .await;
+        return Ok(false);
+    }
+    let tokens_before = sess.get_total_token_usage().await;
     if matches!(phase, CompactionPhase::PreTurn)
         && crate::guardian::is_basic_session_source(&turn_context.session_source)
         && !crate::guardian::should_compact_guardian_input(sess)?
@@ -2029,53 +2140,138 @@ async fn run_auto_compact(
         return Ok(true);
     }
 
-    match turn_context.provider.capabilities().remote_compaction {
-        RemoteCompactionSupport::V2 => {
-            let has_candidate = candidate.is_some();
-            if !has_candidate {
-                emit_compact_metric(
-                    &sess.services.session_telemetry,
-                    "remote_v2",
-                    /*manual*/ false,
-                );
-            }
-            let installed = run_inline_remote_auto_compact_task_v2(
-                Arc::clone(sess),
-                step_context,
-                replacement_step_context,
-                client_session,
-                world_state,
-                reason,
-                phase,
-                candidate,
-                fallback,
-            )
-            .await?;
-            if has_candidate && installed {
-                emit_compact_metric(
-                    &sess.services.session_telemetry,
-                    "remote_v2",
-                    /*manual*/ false,
-                );
-            }
-            Ok(installed)
-        }
-        RemoteCompactionSupport::Unsupported => {
+    let is_cold_resume = turn_context
+        .extension_data
+        .get::<crate::compact_custom::ColdResumeCompaction>()
+        .is_some();
+    let use_local_compaction = turn_context
+        .config
+        .compaction
+        .should_force_local_for_turn(is_cold_resume)
+        || matches!(
+            turn_context.provider.capabilities().remote_compaction,
+            RemoteCompactionSupport::Unsupported
+        );
+    let compact_result = if use_local_compaction {
+        emit_compact_metric(
+            &sess.services.session_telemetry,
+            "local",
+            /*manual*/ false,
+        );
+        run_inline_auto_compact_task(
+            Arc::clone(sess),
+            step_context,
+            replacement_step_context,
+            world_state,
+            reason,
+            phase,
+        )
+        .await
+    } else {
+        let has_candidate = candidate.is_some();
+        if !has_candidate {
             emit_compact_metric(
                 &sess.services.session_telemetry,
-                "local",
+                "remote_v2",
                 /*manual*/ false,
             );
-            run_inline_auto_compact_task(
-                Arc::clone(sess),
-                step_context,
-                replacement_step_context,
-                world_state,
-                reason,
-                phase,
-            )
-            .await
         }
+        let installed = run_inline_remote_auto_compact_task_v2(
+            Arc::clone(sess),
+            step_context,
+            replacement_step_context,
+            client_session,
+            world_state,
+            reason,
+            phase,
+            candidate,
+            fallback,
+        )
+        .await;
+        if let Ok(true) = installed
+            && has_candidate
+        {
+            emit_compact_metric(
+                &sess.services.session_telemetry,
+                "remote_v2",
+                /*manual*/ false,
+            );
+        }
+        installed
+    };
+
+    if circuit_breaker_max.is_some() {
+        match &compact_result {
+            Ok(true) => {
+                let tokens_after = sess.get_total_token_usage().await;
+                let effective = crate::compact_custom::compaction_reclaimed_enough(
+                    tokens_before,
+                    tokens_after,
+                    circuit_breaker_min_reduction,
+                );
+                let count = sess.record_compaction_outcome(effective).await;
+                if !effective {
+                    warn!(
+                        tokens_before,
+                        tokens_after,
+                        consecutive_failures = count,
+                        "Auto-compaction reclaimed less than configured minimum reduction"
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(err)
+                if matches!(err.details(), CodexErrorDetails::Interrupted)
+                    || crate::tasks::ends_turn_as_interrupted(err) => {}
+            Err(_) => {
+                let _ = sess.record_compaction_outcome(/*effective*/ false).await;
+            }
+        }
+    }
+
+    compact_result
+}
+
+async fn is_cold_resume_idle(sess: &Session, turn_context: &TurnContext) -> bool {
+    let Some(idle_minutes) = turn_context.config.compaction.cold_resume_idle_minutes else {
+        return false;
+    };
+    let Some(last_response_at) = sess.last_response_at().await else {
+        return false;
+    };
+    let idle_elapsed = chrono::Utc::now().signed_duration_since(last_response_at);
+    let threshold = chrono::Duration::minutes(i64::try_from(idle_minutes).unwrap_or(i64::MAX));
+    idle_elapsed >= threshold
+}
+
+pub(crate) async fn should_run_cold_resume_compaction(
+    sess: &Session,
+    turn_context: &TurnContext,
+    active_context_tokens: i64,
+) -> bool {
+    let compaction = &turn_context.config.compaction;
+    let Some(idle_minutes) = compaction.cold_resume_idle_minutes else {
+        return false;
+    };
+    if active_context_tokens < compaction.cold_resume_min_tokens {
+        return false;
+    }
+    let Some(last_response_at) = sess.last_response_at().await else {
+        return false;
+    };
+    let idle_elapsed = chrono::Utc::now().signed_duration_since(last_response_at);
+    let threshold = chrono::Duration::minutes(i64::try_from(idle_minutes).unwrap_or(i64::MAX));
+    if idle_elapsed >= threshold {
+        info!(
+            idle_seconds = idle_elapsed.num_seconds(),
+            idle_threshold_minutes = idle_minutes,
+            active_context_tokens,
+            min_tokens = compaction.cold_resume_min_tokens,
+            "Triggering cold-resume pre-compaction"
+        );
+        true
+    } else {
+        false
     }
 }
 

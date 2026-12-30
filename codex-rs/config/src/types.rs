@@ -1413,6 +1413,200 @@ pub struct SandboxWorkspaceWrite {
     pub exclude_slash_tmp: bool,
 }
 
+pub const DEFAULT_COMPACTION_EXTERNAL_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_COMPACTION_EXTERNAL_MAX_INPUT_CHARS: usize = 400_000;
+pub const DEFAULT_COMPACTION_COLD_RESUME_MIN_TOKENS: i64 = 60_000;
+pub const DEFAULT_COMPACTION_CIRCUIT_BREAKER_MIN_REDUCTION_PERCENT: u8 = 15;
+pub const DEFAULT_COMPACTION_MICROCOMPACT_MIN_OUTPUT_CHARS: usize = 1_000;
+
+/// Configuration for custom long-horizon compaction behavior in `config.toml` under `[compaction]`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct CompactionConfigToml {
+    /// Force local compaction (`compact.rs`) instead of remote V2 compaction.
+    #[serde(default)]
+    pub force_local: Option<bool>,
+
+    /// Optional Codex model slug override used for all local compaction summarizations
+    /// (for example `"gpt-6.2-sol"`, `"gpt-6.1-terra"`, or `"gpt-6-luna"`).
+    /// Setting this implicitly selects local compaction.
+    /// Leave unset with `force_local = true` to keep warm auto-compaction on the active
+    /// model (preserving OpenAI's hot prompt cache) while optionally setting `cold_resume_model`.
+    #[serde(default)]
+    pub model: Option<String>,
+
+    /// Optional Codex model slug override used ONLY for cold-resume pre-compaction
+    /// (when prompt cache is already expired after idle time), e.g. `"gpt-6-luna"`.
+    #[serde(default)]
+    pub cold_resume_model: Option<String>,
+
+    /// Optional reasoning effort override for local compaction when `model` or `cold_resume_model` is set.
+    #[serde(default)]
+    pub reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
+
+    /// Optional external OpenAI-compatible chat completions endpoint used for local
+    /// compaction summarization (0% ChatGPT quota). Setting this implicitly selects
+    /// local compaction.
+    #[serde(default)]
+    pub external_endpoint: Option<String>,
+
+    /// Model identifier sent to `external_endpoint`.
+    #[serde(default)]
+    pub external_model: Option<String>,
+
+    /// Optional environment variable name containing a Bearer token for `external_endpoint`.
+    #[serde(default)]
+    pub external_api_key_env: Option<String>,
+
+    /// Timeout in seconds for `external_endpoint` requests (default: 120).
+    #[serde(default)]
+    pub external_timeout_secs: Option<u64>,
+
+    /// Maximum transcript character budget sent to `external_endpoint` (default: 400_000).
+    #[serde(default)]
+    pub external_max_input_chars: Option<usize>,
+
+    /// Whether to fall back to Codex local compaction if `external_endpoint` fails (default: true).
+    #[serde(default)]
+    pub external_fallback_to_local: Option<bool>,
+
+    /// Maximum token budget for retained carryover messages after compaction.
+    /// Overrides both remote V2 (64_000) and local (20_000) defaults when set.
+    #[serde(default)]
+    pub retained_message_token_budget: Option<usize>,
+
+    /// Strip `InputImage` items from retained history on compaction (and from
+    /// local compaction summarizer input) so the post-compaction floor stays flat.
+    #[serde(default)]
+    pub strip_images: Option<bool>,
+
+    /// Automatically run pre-turn compaction when a new user turn arrives after at least
+    /// this many idle minutes since the last completed model response (0 or unset disables).
+    #[serde(default)]
+    pub cold_resume_idle_minutes: Option<u64>,
+
+    /// Minimum active context tokens required for cold-resume pre-compaction
+    /// (default: 60_000 when `cold_resume_idle_minutes` is enabled).
+    #[serde(default)]
+    pub cold_resume_min_tokens: Option<i64>,
+
+    /// Pause auto-compaction after this many consecutive failed or ineffective compactions
+    /// (0 or unset disables the circuit breaker; recommended: 3).
+    #[serde(default)]
+    pub circuit_breaker_max_consecutive: Option<u32>,
+
+    /// Minimum percentage of active context tokens an auto-compaction must reclaim
+    /// to count as effective (0–99, default: 15 when circuit breaker is enabled).
+    #[schemars(range(min = 0, max = 99))]
+    #[serde(default)]
+    pub circuit_breaker_min_reduction_percent: Option<u8>,
+
+    /// Recover from unexpected mid-turn `ContextWindowExceeded` errors on regular turns
+    /// by running one reactive compaction and retrying the step (default: false).
+    #[serde(default)]
+    pub reactive_overflow_compaction: Option<bool>,
+
+    /// On cold resume (after `cold_resume_idle_minutes`), clear stale tool outputs older than
+    /// the newest N tool outputs before deciding whether LLM compaction is needed (unset disables).
+    #[serde(default)]
+    pub microcompact_keep_recent_tool_outputs: Option<usize>,
+
+    /// Minimum character length for a stale tool output to be cleared by cold-resume microcompact
+    /// (default: 1_000).
+    #[serde(default)]
+    pub microcompact_min_output_chars: Option<usize>,
+}
+
+/// Resolved runtime compaction configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompactionConfig {
+    pub force_local: bool,
+    pub model: Option<String>,
+    pub cold_resume_model: Option<String>,
+    pub reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
+    pub external_endpoint: Option<String>,
+    pub external_model: Option<String>,
+    pub external_api_key_env: Option<String>,
+    pub external_timeout_secs: u64,
+    pub external_max_input_chars: usize,
+    pub external_fallback_to_local: bool,
+    pub retained_message_token_budget: Option<usize>,
+    pub strip_images: bool,
+    pub cold_resume_idle_minutes: Option<u64>,
+    pub cold_resume_min_tokens: i64,
+    pub circuit_breaker_max_consecutive: Option<u32>,
+    pub circuit_breaker_min_reduction_percent: u8,
+    pub reactive_overflow_compaction: bool,
+    pub microcompact_keep_recent_tool_outputs: Option<usize>,
+    pub microcompact_min_output_chars: usize,
+}
+
+impl CompactionConfig {
+    pub fn from_toml(toml: Option<CompactionConfigToml>) -> Self {
+        let toml = toml.unwrap_or_default();
+        let trim_opt = |opt: Option<String>| {
+            opt.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+        };
+        Self {
+            force_local: toml.force_local.unwrap_or(false),
+            model: trim_opt(toml.model),
+            cold_resume_model: trim_opt(toml.cold_resume_model),
+            reasoning_effort: toml.reasoning_effort,
+            external_endpoint: trim_opt(toml.external_endpoint),
+            external_model: trim_opt(toml.external_model),
+            external_api_key_env: trim_opt(toml.external_api_key_env),
+            external_timeout_secs: toml
+                .external_timeout_secs
+                .unwrap_or(DEFAULT_COMPACTION_EXTERNAL_TIMEOUT_SECS)
+                .max(1),
+            external_max_input_chars: toml
+                .external_max_input_chars
+                .unwrap_or(DEFAULT_COMPACTION_EXTERNAL_MAX_INPUT_CHARS)
+                .max(4_096),
+            external_fallback_to_local: toml.external_fallback_to_local.unwrap_or(true),
+            retained_message_token_budget: toml.retained_message_token_budget,
+            strip_images: toml.strip_images.unwrap_or(false),
+            cold_resume_idle_minutes: toml.cold_resume_idle_minutes.filter(|minutes| *minutes > 0),
+            cold_resume_min_tokens: toml
+                .cold_resume_min_tokens
+                .unwrap_or(DEFAULT_COMPACTION_COLD_RESUME_MIN_TOKENS)
+                .max(0),
+            circuit_breaker_max_consecutive: toml
+                .circuit_breaker_max_consecutive
+                .filter(|limit| *limit > 0),
+            circuit_breaker_min_reduction_percent: toml
+                .circuit_breaker_min_reduction_percent
+                .unwrap_or(DEFAULT_COMPACTION_CIRCUIT_BREAKER_MIN_REDUCTION_PERCENT)
+                .min(99),
+            reactive_overflow_compaction: toml.reactive_overflow_compaction.unwrap_or(false),
+            microcompact_keep_recent_tool_outputs: toml.microcompact_keep_recent_tool_outputs,
+            microcompact_min_output_chars: toml
+                .microcompact_min_output_chars
+                .unwrap_or(DEFAULT_COMPACTION_MICROCOMPACT_MIN_OUTPUT_CHARS),
+        }
+    }
+
+    /// Returns true when local compaction (`compact.rs`) should be used instead of remote V2.
+    pub fn should_force_local(&self) -> bool {
+        self.force_local || self.model.is_some() || self.external_endpoint.is_some()
+    }
+
+    /// Returns true when local compaction should be used for this specific compaction turn
+    /// (also forcing local compaction on cold resume when `cold_resume_model` is configured).
+    pub fn should_force_local_for_turn(&self, is_cold_resume: bool) -> bool {
+        self.should_force_local() || (is_cold_resume && self.cold_resume_model.is_some())
+    }
+
+    /// Effective carryover token budget, falling back to the caller's upstream default.
+    pub fn effective_retained_message_token_budget(&self, upstream_default: usize) -> usize {
+        self.retained_message_token_budget
+            .unwrap_or(upstream_default)
+    }
+}
+
 #[cfg(test)]
 #[path = "types_tests.rs"]
 mod tests;

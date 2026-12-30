@@ -757,6 +757,12 @@ pub struct Config {
     /// Zero disables turn-end compaction.
     pub model_post_turn_compact_threshold_percent: u8,
 
+    /// Custom long-horizon compaction settings (`[compaction]` in `config.toml`).
+    pub compaction: codex_config::types::CompactionConfig,
+
+    /// Optional model slug override for app-server `thread/sample` requests.
+    pub thread_sample_model: Option<String>,
+
     /// Percentage of the model's full context window at which background compaction starts.
     pub async_compaction_threshold_percent: u8,
 
@@ -3731,6 +3737,21 @@ impl Config {
                 "model_post_turn_compact_threshold_percent must be between 0 and 100",
             ));
         }
+        let compaction = codex_config::types::CompactionConfig::from_toml(cfg.compaction.take());
+        if let Some(endpoint) = compaction.external_endpoint.as_deref() {
+            codex_http_client::validate_endpoint_url(endpoint, "compaction.external_endpoint")
+                .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+            if compaction.external_model.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "compaction.external_model must be set when compaction.external_endpoint is configured",
+                ));
+            }
+        }
+        let thread_sample_model = cfg.thread_sample_model.take().and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
         let async_compaction_threshold_percent = cfg.features.as_ref()
             .and_then(|features| features.async_compaction.as_ref())
             .and_then(|feature| match feature {
@@ -5030,6 +5051,8 @@ impl Config {
             model_post_turn_compact_threshold_percent: cfg
                 .model_post_turn_compact_threshold_percent
                 .unwrap_or_default(),
+            compaction,
+            thread_sample_model,
             async_compaction_threshold_percent,
             model_provider_id,
             model_provider,
