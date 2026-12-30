@@ -1312,3 +1312,118 @@ async fn compaction_circuit_breaker_trips_and_resets() {
     assert_eq!(session.record_compaction_outcome(true).await, 0);
     assert_eq!(session.compaction_circuit_breaker_tripped(Some(3)).await, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_same_model_local_compaction_preserves_cache_prefix_while_stripping_retained_images()
+-> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let provider = ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        move |config| {
+            config.model = Some("gpt-5.2".to_string());
+            config.model_provider = provider;
+            config.model_provider.supports_websockets = false;
+            config.compaction.force_local = true;
+            config.compaction.retained_message_token_budget = Some(6_000);
+            config.compaction.strip_images = true;
+        },
+    )
+    .await;
+
+    const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let image_msg = ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![
+            ContentItem::InputText {
+                text: "Check this screenshot".to_string(),
+            },
+            ContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: Arc::from(TINY_PNG_DATA_URL),
+                },
+                detail: None,
+            },
+        ],
+        phase: None,
+        status: None,
+        encrypted_content: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    session
+        .record_conversation_items(&turn, turn.model_info(), &[image_msg.clone()])
+        .await;
+
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_assistant_message("s1", "Warm cached summary"),
+                responses::ev_completed("resp-warm-cache"),
+            ]),
+            responses::sse(vec![
+                responses::ev_assistant_message("s2", "Cold text-only summary"),
+                responses::ev_completed("resp-cold-cache"),
+            ]),
+        ],
+    )
+    .await;
+
+    // 1. Warm same-model compaction: keeps image in request prefix for cache hit,
+    //    sets parallel_tool_calls = true, and strips image from post-compaction history.
+    let step_warm = session
+        .capture_step_context(Arc::clone(&turn), &tokio_util::sync::CancellationToken::new())
+        .await?;
+    let ws1 = Arc::new(
+        session
+            .build_world_state_for_step(&step_warm, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(Arc::clone(&session), step_warm, ws1).await?;
+
+    let post_warm_history = session.clone_history().await;
+    assert!(
+        !post_warm_history.raw_items().any(|item| matches!(
+            item,
+            ResponseItem::Message { content, .. }
+                if content.iter().any(|c| matches!(c, ContentItem::InputImage { .. }))
+        )),
+        "post-compaction retained history must still strip images"
+    );
+
+    // 2. Cold-resume compaction: strips image from the compaction input prompt too.
+    session
+        .record_conversation_items(&turn, turn.model_info(), &[image_msg])
+        .await;
+    let step_cold = session
+        .capture_step_context(turn, &tokio_util::sync::CancellationToken::new())
+        .await?;
+    step_cold
+        .turn
+        .extension_data
+        .insert(crate::compact_custom::ColdResumeCompaction);
+    let ws2 = Arc::new(
+        session
+            .build_world_state_for_step(&step_cold, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(Arc::clone(&session), step_cold, ws2).await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let warm_body = requests[0].body_json();
+    assert!(
+        warm_body.to_string().contains("\"input_image\""),
+        "warm same-model compaction must preserve input images so prompt cache prefix matches; got: {warm_body}"
+    );
+    assert_eq!(warm_body["parallel_tool_calls"], json!(true));
+    let cold_body = requests[1].body_json();
+    assert!(
+        !cold_body.to_string().contains("\"input_image\""),
+        "cold-resume compaction should strip input images; got: {cold_body}"
+    );
+    Ok(())
+}

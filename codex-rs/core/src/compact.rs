@@ -66,6 +66,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout_trace::InferenceTraceContext;
+use codex_tools::ToolSpec;
 use codex_utils_output_truncation::approx_token_count;
 use tracing::error;
 use tracing::warn;
@@ -142,6 +143,7 @@ pub(crate) async fn run_inline_auto_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
+    client_session: &mut ModelClientSession,
     world_state: Arc<WorldState>,
     reason: CompactionReason,
     phase: CompactionPhase,
@@ -150,6 +152,7 @@ pub(crate) async fn run_inline_auto_compact_task(
         sess,
         step_context,
         replacement_step_context,
+        Some(client_session),
         world_state,
         CompactionTurnMetadata::new(
             CompactionTrigger::Auto,
@@ -170,6 +173,7 @@ pub(crate) async fn run_compact_task(
         sess.clone(),
         Arc::clone(&step_context),
         step_context,
+        /*client_session*/ None,
         world_state,
         CompactionTurnMetadata::new(
             CompactionTrigger::Manual,
@@ -186,6 +190,7 @@ async fn run_compact_task_inner(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
+    client_session: Option<&mut ModelClientSession>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<bool> {
@@ -222,6 +227,7 @@ async fn run_compact_task_inner(
         Arc::clone(&sess),
         step_context,
         replacement_step_context,
+        client_session,
         world_state,
         compaction_metadata,
     ))
@@ -272,6 +278,7 @@ async fn run_compact_task_inner_impl(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
+    client_session: Option<&mut ModelClientSession>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<String> {
@@ -373,19 +380,35 @@ async fn run_compact_task_inner_impl(
                 .as_ref()
                 .and_then(|(_, effort)| effort.clone());
             let is_cross_model = compaction_model_info.slug != turn_context.model_info().slug;
-            let prompt_modalities: &[InputModality] = if strip_images {
-                &[InputModality::Text]
-            } else {
-                &compaction_model_info.input_modalities
-            };
+            let is_cold_resume = turn_context
+                .extension_data
+                .get::<crate::compact_custom::ColdResumeCompaction>()
+                .is_some();
+            // Keep images in the compaction *input* during warm same-model compaction so the
+            // request stays prefix-cache-identical with the live turn; images are still stripped
+            // from the post-compaction retained history below. Strip images from input only when
+            // cache is already cold or we switched models.
+            let prompt_modalities: &[InputModality] =
+                if strip_images && (is_cross_model || is_cold_resume) {
+                    &[InputModality::Text]
+                } else {
+                    &compaction_model_info.input_modalities
+                };
 
             let mut retry_state = ResponsesStreamRetryState::default();
             let mut audio_retries = 0;
             let budget_audio =
                 crate::compact_audio::applies(&turn_context, prompt_modalities);
-            // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
-            // request tracking) survives retries within this compact turn.
-            let mut client_session = sess.services.model_client.new_session();
+            // Reuse the active turn's client session on same-model compaction so WebSocket
+            // incremental continuation and sticky routing hit the hot KV cache.
+            let mut owned_client_session = None;
+            let client_session = if !is_cross_model
+                && let Some(existing) = client_session
+            {
+                existing
+            } else {
+                owned_client_session.insert(sess.services.model_client.new_session())
+            };
             let compaction_response = loop {
                 // Clone is required because of the loop
                 let mut turn_input = history
@@ -424,9 +447,37 @@ async fn run_compact_task_inner_impl(
                 } else {
                     fallback_instructions.clone()
                 };
+                // Mirror `compact_remote_v2_attempt` prefix fields on same-model compaction so
+                // `previous_response_id` continuation and prompt-cache prefix reuse stay intact.
+                let tools_in_history = step_context.incremental_tools_feature().is_some()
+                    && turn_input
+                        .iter()
+                        .any(|item| matches!(item, ResponseItem::AdditionalTools { .. }));
+                let tools = if is_cross_model {
+                    Arc::from([])
+                } else if tools_in_history {
+                    step_context
+                        .tool_router
+                        .model_visible_specs()
+                        .iter()
+                        .filter(|tool| matches!(tool, ToolSpec::WebSearch { .. }))
+                        .cloned()
+                        .collect()
+                } else {
+                    step_context.tool_router.model_visible_specs()
+                };
                 let prompt = Prompt {
                     input: turn_input,
+                    tools,
+                    parallel_tool_calls: !is_cross_model,
                     base_instructions,
+                    output_schema: if is_cross_model {
+                        None
+                    } else {
+                        turn_context.final_output_json_schema.clone()
+                    },
+                    output_schema_strict: !is_cross_model
+                        && !crate::guardian::is_basic_session_source(&turn_context.session_source),
                     prompt_cache_ttl: turn_context.prompt_cache_ttl,
                     cyber_access_program: if is_cross_model {
                         None
@@ -435,18 +486,21 @@ async fn run_compact_task_inner_impl(
                     },
                     saved_program: turn_context.extension_data.get(),
                     retry_route: turn_context.extension_data.get(),
-                    ..Default::default()
                 };
-                let responses_metadata = sess
+                let mut responses_metadata = sess
                     .compaction_responses_metadata(&step_context, compaction_metadata)
                     .await;
+                if !is_cross_model {
+                    responses_metadata.tool_namespaces_info =
+                        step_context.tool_router.tool_namespaces_info().cloned();
+                }
                 let mut prompt = Arc::new(prompt);
                 let attempt_result = loop {
                     let result = Box::pin(drain_to_completed(
                         &mut request,
                         &sess,
                         &step_context,
-                        &mut client_session,
+                        client_session,
                         &responses_metadata,
                         &prompt,
                         compaction_metadata.phase(),
@@ -491,7 +545,7 @@ async fn run_compact_task_inner_impl(
                         handle_response_stream_error(
                             &mut retry_state,
                             e,
-                            &mut client_session,
+                            client_session,
                             &sess,
                             &step_context,
                             ResponsesStreamRequest::LocalCompaction(compaction_metadata.phase()),
@@ -1059,7 +1113,7 @@ async fn drain_to_completed(
         Some(effort) => Some(effort.clone()),
         None => {
             sess.reasoning_effort_for_request(
-                &turn_context.initial_settings,
+                &step_context.settings,
                 RequestEffortUsage::Compaction,
             )
             .await
@@ -1077,8 +1131,8 @@ async fn drain_to_completed(
                 &turn_context.session_telemetry,
                 SamplingOptions {
                     reasoning_effort,
-                    reasoning_summary: turn_context.reasoning_summary(),
-                    service_tier: turn_context.config.service_tier.clone(),
+                    reasoning_summary: step_context.settings.reasoning_summary,
+                    service_tier: step_context.settings.service_tier.clone(),
                 },
                 responses_metadata,
                 // Rollout tracing currently models remote compaction only; local compaction streams

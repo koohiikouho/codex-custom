@@ -2162,6 +2162,7 @@ async fn run_auto_compact(
             Arc::clone(sess),
             step_context,
             replacement_step_context,
+            client_session,
             world_state,
             reason,
             phase,
